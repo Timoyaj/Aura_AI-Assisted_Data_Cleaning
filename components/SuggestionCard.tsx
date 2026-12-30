@@ -8,60 +8,72 @@ interface SuggestionCardProps {
   onSelect: (suggestion: Suggestion | null) => void;
 }
 
-const SuggestionCard: React.FC<SuggestionCardProps> = ({ suggestion, onApprove, onReject, onSelect }) => {
-  const getSuggestionTypePill = (type: Suggestion['suggestion_type']) => {
-    switch(type) {
-      case 'STANDARDIZE_TEXT':
-        return <span className="text-xs font-medium bg-blue-100 text-blue-800 px-2 py-0.5 rounded-full">Standardize</span>;
-      case 'FLAG_OUTLIER':
-        return <span className="text-xs font-medium bg-yellow-100 text-yellow-800 px-2 py-0.5 rounded-full">Outlier</span>;
-      case 'FIX_FORMAT':
-        return <span className="text-xs font-medium bg-purple-100 text-purple-800 px-2 py-0.5 rounded-full">Format</span>;
-      default:
-        return <span className="text-xs font-medium bg-slate-200 text-slate-800 px-2 py-0.5 rounded-full">General</span>;
-    }
-  };
+const typeLabels: Record<Suggestion['suggestion_type'], string> = {
+  STANDARDIZE_TEXT: 'Standardize',
+  FLAG_OUTLIER: 'Outlier',
+  FIX_FORMAT: 'Format',
+  IMPUTE_MISSING: 'Missing',
+  REMOVE_DUPLICATE: 'Duplicate',
+};
 
+const SuggestionCard: React.FC<SuggestionCardProps> = ({
+  suggestion,
+  onApprove,
+  onReject,
+  onSelect,
+}) => {
   return (
-    <div 
-        className="p-4 hover:bg-slate-50/50"
-        onMouseEnter={() => onSelect(suggestion)}
-        onMouseLeave={() => onSelect(null)}
+    <div
+      className="p-4 hover:bg-slate-50/70 transition-colors"
+      onMouseEnter={() => onSelect(suggestion)}
+      onMouseLeave={() => onSelect(null)}
     >
-      <div className="flex justify-between items-start mb-2">
-        <div className="flex items-center space-x-2">
-           {getSuggestionTypePill(suggestion.suggestion_type)}
-           <span className="text-sm font-semibold text-slate-800">Column: '{suggestion.column_name}'</span>
-           {suggestion.row_index !== undefined && <span className="text-sm text-slate-500">Row: {suggestion.row_index + 1}</span>}
-        </div>
+      <div className="flex items-center gap-1.5 text-xs text-slate-500 mb-1.5 flex-wrap">
+        <span className="font-semibold text-slate-800">
+          {typeLabels[suggestion.suggestion_type] ?? 'Review'}
+        </span>
+        <span aria-hidden="true">·</span>
+        <span className="font-mono text-slate-700">{suggestion.column_name}</span>
+        {suggestion.row_index !== undefined && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span className="tabular-nums">Row {suggestion.row_index + 1}</span>
+          </>
+        )}
       </div>
-      
-      <p className="text-slate-700 mb-2">{suggestion.description}</p>
-      
+
+      <p className="text-xs text-slate-800 leading-relaxed mb-2">{suggestion.description}</p>
+
       {suggestion.original_value !== undefined && suggestion.suggested_value !== undefined && (
-          <div className="flex items-center space-x-2 text-sm bg-slate-100 p-2 rounded-md border border-slate-200">
-              <span className="line-through text-red-600 font-mono text-xs">{`'${suggestion.original_value}'`}</span>
-              <span className="text-slate-400">&rarr;</span>
-              <span className="font-semibold text-green-700 font-mono text-xs">{`'${suggestion.suggested_value}'`}</span>
-          </div>
+        <div className="flex items-center gap-2 text-xs bg-slate-50 px-2.5 py-1.5 rounded-md border border-slate-200 overflow-x-auto">
+          <span className="line-through text-red-600 font-mono whitespace-nowrap">
+            {`'${suggestion.original_value}'`}
+          </span>
+          <span className="text-slate-400 shrink-0">&rarr;</span>
+          <span className="font-semibold text-emerald-700 font-mono whitespace-nowrap">
+            {`'${suggestion.suggested_value}'`}
+          </span>
+        </div>
       )}
 
-      <p className="text-xs text-slate-500 mt-2 italic">
-        <strong>Rationale:</strong> {suggestion.rationale}
+      <p className="text-[11px] text-slate-500 mt-2 leading-relaxed">
+        <span className="font-medium text-slate-600">Rationale:</span> {suggestion.rationale}
       </p>
 
-      <div className="flex items-center justify-end space-x-2 mt-4">
+      <div className="flex items-center justify-end gap-2 mt-3">
         <button
+          type="button"
           onClick={onReject}
-          className="px-3 py-1 text-sm font-semibold text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2"
+          className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
         >
-          Reject
+          Dismiss
         </button>
         <button
+          type="button"
           onClick={onApprove}
-          className="px-3 py-1 text-sm font-semibold text-white bg-slate-900 border border-slate-900 rounded-md hover:bg-slate-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2"
+          className="px-2.5 py-1 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
         >
-          Approve
+          Apply
         </button>
       </div>
     </div>

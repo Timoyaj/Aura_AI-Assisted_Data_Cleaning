@@ -1,104 +1,145 @@
+import type {
+  AiProviderConfig,
+  AiScanOptions,
+  CsvData,
+  DiscoveredModel,
+  Suggestion,
+} from '../types';
 
-import { GoogleGenAI, Type } from "@google/genai";
-import type { CsvData, Suggestion } from '../types';
+export interface ProviderTestResult {
+  ok: boolean;
+  latencyMs?: number;
+  model?: string;
+  message?: string;
+  error?: string;
+}
 
-const getApiKey = (): string => {
-  const apiKey = process.env.API_KEY;
-  if (!apiKey) {
-    throw new Error("API_KEY environment variable not set.");
+export interface ModelDiscoveryResult {
+  ok: boolean;
+  models: DiscoveredModel[];
+  totalCount: number;
+  freeCount: number;
+  error?: string;
+}
+
+function serializeProvider(provider?: AiProviderConfig) {
+  if (!provider || provider.apiStyle === 'gemini-builtin') {
+    return { apiStyle: 'gemini-builtin' as const };
   }
-  return apiKey;
+  return {
+    apiStyle: provider.apiStyle,
+    baseUrl: provider.baseUrl.trim(),
+    model: provider.model.trim(),
+    apiKey: provider.apiKey.trim(),
+  };
+}
+
+export const getCleaningSuggestions = async (
+  csvData: CsvData,
+  options?: AiScanOptions,
+  provider?: AiProviderConfig
+): Promise<Suggestion[]> => {
+  const excludedSet = new Set(options?.excludedColumns ?? []);
+  const includedIndices = csvData.header
+    .map((col, idx) => ({ col, idx }))
+    .filter(({ col }) => !excludedSet.has(col));
+
+  // Filter out excluded columns on the client before transmitting so sensitive data never leaves the browser
+  const payload = {
+    header: includedIndices.map(({ col }) => col),
+    rows: csvData.rows
+      .slice(0, 20)
+      .map((row) => includedIndices.map(({ idx }) => row[idx] ?? '')),
+    targetColumn: options?.targetColumn ?? null,
+    focusAreas: options?.focusAreas ?? ['standardize', 'typos', 'formats', 'outliers', 'missing'],
+    excludedColumns: [],
+    provider: serializeProvider(provider),
+  };
+
+  const response = await fetch('/api/suggestions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    const message =
+      typeof data?.error === 'string' && data.error.trim().length > 0
+        ? data.error
+        : `Failed to get cleaning suggestions (HTTP ${response.status}).`;
+    throw new Error(message);
+  }
+
+  return Array.isArray(data?.suggestions) ? (data.suggestions as Suggestion[]) : [];
 };
 
-const ai = new GoogleGenAI({ apiKey: getApiKey() });
+export const testProviderConnection = async (
+  provider: AiProviderConfig
+): Promise<ProviderTestResult> => {
+  const response = await fetch('/api/providers/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider: serializeProvider(provider) }),
+  });
 
-const suggestionSchema = {
-  type: Type.OBJECT,
-  properties: {
-    suggestion_type: {
-      type: Type.STRING,
-      description: "Type of cleaning suggestion. E.g., 'STANDARDIZE_TEXT', 'FLAG_OUTLIER', 'FIX_FORMAT', 'IMPUTE_MISSING'.",
-      enum: ['STANDARDIZE_TEXT', 'FLAG_OUTLIER', 'FIX_FORMAT', 'IMPUTE_MISSING', 'REMOVE_DUPLICATE'],
-    },
-    column_name: {
-      type: Type.STRING,
-      description: "The name of the column where the issue is found."
-    },
-    row_index: {
-      type: Type.INTEGER,
-      description: "The zero-based index of the specific row if the issue is in a single cell. If the suggestion applies to multiple rows (e.g. standardizing all 'N/A' to null), omit this field.",
-      nullable: true
-    },
-    description: {
-      type: Type.STRING,
-      description: "A user-friendly, one-sentence description of the suggested change."
-    },
-    rationale: {
-      type: Type.STRING,
-      description: "A clear, concise explanation of why this suggestion is being made (Explainable AI)."
-    },
-    original_value: {
-      type: Type.STRING,
-      description: "The original value that needs changing. Required for STANDARDIZE_TEXT.",
-      nullable: true,
-    },
-    suggested_value: {
-      type: Type.STRING,
-      description: "The proposed new value. Can be an empty string for deletions.",
-      nullable: true,
-    },
-  },
-  required: ["suggestion_type", "column_name", "description", "rationale"]
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data?.ok) {
+    return {
+      ok: false,
+      error:
+        typeof data?.error === 'string' && data.error.trim().length > 0
+          ? data.error
+          : `Connection test failed (HTTP ${response.status}).`,
+    };
+  }
+
+  return {
+    ok: true,
+    latencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : undefined,
+    model: typeof data.model === 'string' ? data.model : provider.model,
+    message: typeof data.message === 'string' ? data.message : 'Connected successfully.',
+  };
 };
 
-export const getCleaningSuggestions = async (csvData: CsvData): Promise<Suggestion[]> => {
-  // Take header + first 20 rows as a sample to send to the AI
-  const sampleData = [csvData.header, ...csvData.rows.slice(0, 20)];
-  const csvSample = sampleData.map(row => row.join(',')).join('\n');
-
-  const prompt = `
-    You are an expert data analyst specializing in data cleaning for social science and market research survey data.
-    Your goal is to identify common data quality issues and suggest corrections.
-    Analyze the following CSV data sample and provide a list of cleaning suggestions.
-
-    Focus on these common issues:
-    1.  Inconsistent text responses that should be standardized (e.g., "USA", "U.S.A.", "United States" should all be "USA").
-    2.  Clear data entry errors or typos.
-    3.  Structural errors or formatting issues (e.g., inconsistent date formats).
-    4.  Statistical outliers in numerical columns that might be errors.
-
-    Return your findings as a JSON array of suggestion objects. Each object must conform to the provided schema.
-    Only return suggestions for clear, unambiguous issues. If the data looks clean, return an empty array.
-
-    Data Sample:
-    ---
-    ${csvSample}
-    ---
-  `;
-
-  try {
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.ARRAY,
-          items: suggestionSchema,
-        },
+export const discoverProviderModels = async (
+  provider: AiProviderConfig
+): Promise<ModelDiscoveryResult> => {
+  const response = await fetch('/api/providers/models', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      provider: {
+        apiStyle: provider.apiStyle,
+        baseUrl: provider.baseUrl.trim(),
+        apiKey: provider.apiKey.trim(),
       },
-    });
-    
-    const jsonString = response.text.trim();
-    if (!jsonString) {
-        return [];
-    }
-    const suggestions: Suggestion[] = JSON.parse(jsonString);
-    return suggestions;
+    }),
+  });
 
-  } catch (error) {
-    console.error("Error calling Gemini API:", error);
-    // In case of API error, return an empty array to prevent app crash
-    return [];
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data?.ok) {
+    return {
+      ok: false,
+      models: [],
+      totalCount: 0,
+      freeCount: 0,
+      error:
+        typeof data?.error === 'string' && data.error.trim().length > 0
+          ? data.error
+          : `Failed to discover models (HTTP ${response.status}).`,
+    };
   }
+
+  const models = Array.isArray(data.models) ? (data.models as DiscoveredModel[]) : [];
+  return {
+    ok: true,
+    models,
+    totalCount: typeof data.totalCount === 'number' ? data.totalCount : models.length,
+    freeCount:
+      typeof data.freeCount === 'number'
+        ? data.freeCount
+        : models.filter((m) => m.isFree).length,
+  };
 };

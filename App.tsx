@@ -1,127 +1,559 @@
-import React, { useState, useCallback } from 'react';
-import type { ParseResult } from 'papaparse';
+import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
+import { Settings } from 'lucide-react';
 import DataImportScreen from './components/DataImportScreen';
+import ImportPreview from './components/ImportPreview';
 import DataCleaningWorkbench from './components/DataCleaningWorkbench';
+import SettingsModal from './components/SettingsModal';
+import ToastContainer from './components/ToastContainer';
 import { getCleaningSuggestions } from './services/geminiService';
-import type { Suggestion, TransformationLogEntry, CsvData } from './types';
+import type {
+  AiScanOptions,
+  AiSettings,
+  CleaningResult,
+  CsvData,
+  DataDiff,
+  PendingImport,
+  RecipeOperation,
+  Suggestion,
+  ToastMessage,
+  TransformationLogEntry,
+} from './types';
 import { generatePseudoCode } from './utils/codeGenerator';
+import { replayRecipeStep } from './utils/dataCleaner';
+import { computeDataDiff, emptyDataDiff } from './utils/diffUtils';
+import {
+  getActiveProvider,
+  loadAiSettings,
+  saveAiSettings,
+} from './utils/aiProviders';
+
+interface HistorySnapshot {
+  csvData: CsvData;
+  logEntries: TransformationLogEntry[];
+  suggestions: Suggestion[];
+  label: string;
+}
+
+const AI_PREF_KEY = 'aura_ai_enabled';
 
 const App: React.FC = () => {
-  const [csvData, setCsvData] = useState<CsvData | null>(null);
   const [fileName, setFileName] = useState<string>('');
-  const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
-  const [transformationLog, setTransformationLog] = useState<TransformationLogEntry[]>([]);
+  const [pendingImport, setPendingImport] = useState<PendingImport | null>(null);
+  const [history, setHistory] = useState<HistorySnapshot[]>([]);
+  const [historyIndex, setHistoryIndex] = useState<number>(-1);
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [hasAiScanned, setHasAiScanned] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const toastIdRef = useRef(1);
 
-  const handleDataUpload = useCallback(async (results: ParseResult<string[]>, name: string) => {
-    setIsLoading(true);
-    setError(null);
-    setSuggestions([]);
-    setTransformationLog([]);
-    
-    const header = results.data[0];
-    const data = results.data.slice(1).filter(row => row.length === header.length);
-
-    const structuredData = { header, rows: data };
-    setCsvData(structuredData);
-    setFileName(name);
-
+  const [aiEnabled, setAiEnabled] = useState<boolean>(() => {
     try {
-      const aiSuggestions = await getCleaningSuggestions(structuredData);
-      setSuggestions(aiSuggestions);
-    } catch (e) {
-      console.error(e);
-      setError('Failed to get cleaning suggestions from AI. Please check the API key and try again.');
-    } finally {
-      setIsLoading(false);
+      return window.localStorage.getItem(AI_PREF_KEY) === 'true';
+    } catch {
+      return false;
     }
+  });
+  const [aiSettings, setAiSettings] = useState<AiSettings>(() => loadAiSettings());
+  const [showSettings, setShowSettings] = useState<boolean>(false);
+
+  const activeProvider = useMemo(() => getActiveProvider(aiSettings), [aiSettings]);
+
+  const handleUpdateAiSettings = useCallback((next: AiSettings) => {
+    setAiSettings(next);
+    saveAiSettings(next);
   }, []);
 
-  const handleApproveSuggestion = useCallback((suggestion: Suggestion, suggestionIndex: number) => {
-    if (!csvData) return;
+  const current = historyIndex >= 0 ? history[historyIndex] : null;
+  const csvData = current?.csvData ?? null;
+  const originalCsvData = history.length > 0 ? history[0].csvData : null;
+  const previousCsvData = historyIndex > 0 ? history[historyIndex - 1].csvData : null;
+  const transformationLog = current?.logEntries ?? [];
+  const suggestions = current?.suggestions ?? [];
 
-    // Create a deep copy to avoid direct state mutation
-    const newCsvData: CsvData = {
-      header: [...csvData.header],
-      rows: csvData.rows.map(row => [...row]),
-    };
-    
-    const colIndex = newCsvData.header.indexOf(suggestion.column_name);
-    if (colIndex === -1) return;
+  const lastActionDiff = useMemo<DataDiff>(() => {
+    if (!previousCsvData || !csvData || transformationLog.length === 0) {
+      return emptyDataDiff();
+    }
+    return computeDataDiff(previousCsvData, csvData, transformationLog[0]?.actionType);
+  }, [previousCsvData, csvData, transformationLog]);
 
-    if(suggestion.row_index !== undefined && suggestion.row_index !== null) {
-      // Apply change to a specific cell
-      newCsvData.rows[suggestion.row_index][colIndex] = suggestion.suggested_value!;
-    } else {
-       // Apply change to the whole column based on original value
-      newCsvData.rows.forEach(row => {
-        if(row[colIndex] === suggestion.original_value) {
-          row[colIndex] = suggestion.suggested_value!;
-        }
+  const stepDiffs = useMemo<Record<number, DataDiff>>(() => {
+    const map: Record<number, DataDiff> = {};
+    for (let i = 1; i < history.length; i++) {
+      const topEntry = history[i].logEntries[0];
+      if (!topEntry || map[topEntry.id]) continue;
+      map[topEntry.id] = computeDataDiff(
+        history[i - 1].csvData,
+        history[i].csvData,
+        topEntry.actionType
+      );
+    }
+    return map;
+  }, [history]);
+
+  const canUndo = historyIndex > 0;
+  const canRedo = historyIndex >= 0 && historyIndex < history.length - 1;
+  const undoLabel = canUndo ? history[historyIndex]?.label ?? null : null;
+  const redoLabel = canRedo ? history[historyIndex + 1]?.label ?? null : null;
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const notify = useCallback(
+    (kind: ToastMessage['kind'], text: string, undoable = false) => {
+      const id = toastIdRef.current++;
+      setToasts((prev) => [...prev.slice(-2), { id, kind, text, undoable }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 4200);
+    },
+    []
+  );
+
+  const handleToggleAi = useCallback(
+    (enabled: boolean) => {
+      setAiEnabled(enabled);
+      setError(null);
+      try {
+        window.localStorage.setItem(AI_PREF_KEY, String(enabled));
+      } catch {
+        // Ignore storage errors
+      }
+      notify(
+        'info',
+        enabled
+          ? 'AI Assist enabled. Configure scope and click Run Scan.'
+          : 'Switched to Manual Only mode.'
+      );
+    },
+    [notify]
+  );
+
+  const pushSnapshot = useCallback(
+    (next: HistorySnapshot) => {
+      setHistory((prev) => {
+        const sliced = prev.slice(0, historyIndex + 1);
+        return [...sliced, next];
       });
-    }
+      setHistoryIndex((prev) => prev + 1);
+    },
+    [historyIndex]
+  );
 
-    setCsvData(newCsvData);
+  const handleUndo = useCallback(() => {
+    if (!canUndo) return;
+    const undoneLabel = history[historyIndex]?.label;
+    setHistoryIndex((prev) => prev - 1);
+    notify('info', undoneLabel ? `Undid: ${undoneLabel}` : 'Undid last step.');
+  }, [canUndo, history, historyIndex, notify]);
 
-    const newLogEntry: TransformationLogEntry = {
-      id: Date.now(),
-      description: suggestion.description,
-      suggestion,
-      timestamp: new Date().toISOString(),
-      pseudoCode: generatePseudoCode(suggestion),
+  const handleRedo = useCallback(() => {
+    if (!canRedo) return;
+    const redoneLabel = history[historyIndex + 1]?.label;
+    setHistoryIndex((prev) => prev + 1);
+    notify('info', redoneLabel ? `Redid: ${redoneLabel}` : 'Redid step.');
+  }, [canRedo, history, historyIndex, notify]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!csvData) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if ((key === 'z' && e.shiftKey) || key === 'y') {
+        e.preventDefault();
+        handleRedo();
+      }
     };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [csvData, handleUndo, handleRedo]);
 
-    setTransformationLog(prevLog => [newLogEntry, ...prevLog]);
-    setSuggestions(prev => prev.filter((_, index) => index !== suggestionIndex));
-
-  }, [csvData]);
-  
-  const handleRejectSuggestion = useCallback((suggestionIndex: number) => {
-    setSuggestions(prev => prev.filter((_, index) => index !== suggestionIndex));
+  const initializeDataset = useCallback((structuredData: CsvData, name: string) => {
+    setFileName(name);
+    setHistory([
+      {
+        csvData: {
+          header: [...structuredData.header],
+          rows: structuredData.rows.map((r) => [...r]),
+        },
+        logEntries: [],
+        suggestions: [],
+        label: 'Initial import',
+      },
+    ]);
+    setHistoryIndex(0);
+    setHasAiScanned(false);
+    setError(null);
+    setIsLoading(false);
   }, []);
 
-  const resetState = () => {
-    setCsvData(null);
+  const handleConfirmImport = useCallback(
+    (data: CsvData, name: string) => {
+      const isSample = pendingImport?.source === 'sample';
+      setPendingImport(null);
+      initializeDataset(data, name);
+      notify(
+        isSample ? 'info' : 'success',
+        isSample
+          ? `Loaded sample dataset: ${name}`
+          : `Loaded ${name} (${data.rows.length} rows × ${data.header.length} columns)`
+      );
+    },
+    [pendingImport, initializeDataset, notify]
+  );
+
+  const handleRunAiScan = useCallback(
+    async (options: AiScanOptions) => {
+      if (!csvData || !aiEnabled) return;
+      setIsLoading(true);
+      setError(null);
+      setHasAiScanned(true);
+      try {
+        const aiSuggestions = await getCleaningSuggestions(csvData, options, activeProvider);
+        setHistory((prev) => {
+          const copy = [...prev];
+          if (historyIndex >= 0 && copy[historyIndex]) {
+            copy[historyIndex] = {
+              ...copy[historyIndex],
+              suggestions: aiSuggestions,
+            };
+          }
+          return copy;
+        });
+        notify(
+          aiSuggestions.length > 0 ? 'success' : 'info',
+          aiSuggestions.length > 0
+            ? `AI scan found ${aiSuggestions.length} suggestion${aiSuggestions.length === 1 ? '' : 's'}.`
+            : 'AI scan complete — no issues flagged.'
+        );
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : 'Failed to get cleaning suggestions.';
+        setError(msg);
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [csvData, aiEnabled, activeProvider, historyIndex, notify]
+  );
+
+  const handleApplyCleaning = useCallback(
+    (result: CleaningResult) => {
+      if (!current) return;
+      const newEntry: TransformationLogEntry = {
+        id: Date.now() + Math.floor(Math.random() * 1000),
+        timestamp: new Date().toISOString(),
+        source: 'manual',
+        actionType: result.actionType,
+        columnName: result.columnName,
+        description: result.description,
+        affectedRows: result.affectedRows,
+        affectedCells: result.affectedCells,
+        recipeOp: result.recipeOp,
+        pseudoCode: result.pseudoCode,
+      };
+      pushSnapshot({
+        csvData: result.nextData,
+        logEntries: [newEntry, ...current.logEntries],
+        suggestions: current.suggestions,
+        label: result.description,
+      });
+      notify('success', result.description, true);
+    },
+    [current, pushSnapshot, notify]
+  );
+
+  const handleApproveSuggestion = useCallback(
+    (suggestion: Suggestion, suggestionIndex: number) => {
+      if (!current) return;
+      const newCsvData: CsvData = {
+        header: [...current.csvData.header],
+        rows: current.csvData.rows.map((row) => [...row]),
+      };
+
+      const colIndex = newCsvData.header.indexOf(suggestion.column_name);
+      if (colIndex === -1) return;
+
+      let affectedCells = 0;
+      const rowSet = new Set<number>();
+
+      if (suggestion.suggestion_type === 'REMOVE_DUPLICATE') {
+        const seen = new Set<string>();
+        const kept: string[][] = [];
+        newCsvData.rows.forEach((row) => {
+          const sig = JSON.stringify(row);
+          if (!seen.has(sig)) {
+            seen.add(sig);
+            kept.push(row);
+          }
+        });
+        const removed = newCsvData.rows.length - kept.length;
+        newCsvData.rows = kept;
+        affectedCells = removed * newCsvData.header.length;
+        for (let i = 0; i < removed; i++) rowSet.add(i);
+      } else if (suggestion.row_index !== undefined && suggestion.row_index !== null) {
+        if (newCsvData.rows[suggestion.row_index] && suggestion.suggested_value !== undefined) {
+          newCsvData.rows[suggestion.row_index][colIndex] = suggestion.suggested_value;
+          affectedCells = 1;
+          rowSet.add(suggestion.row_index);
+        }
+      } else if (suggestion.suggested_value !== undefined) {
+        newCsvData.rows.forEach((row, idx) => {
+          if (row[colIndex] === suggestion.original_value) {
+            row[colIndex] = suggestion.suggested_value!;
+            affectedCells++;
+            rowSet.add(idx);
+          }
+        });
+      }
+
+      const newLogEntry: TransformationLogEntry = {
+        id: Date.now(),
+        timestamp: new Date().toISOString(),
+        source: 'ai',
+        actionType: suggestion.suggestion_type,
+        columnName: suggestion.column_name,
+        description: suggestion.description,
+        affectedRows: rowSet.size,
+        affectedCells,
+        suggestion,
+        pseudoCode: generatePseudoCode(suggestion),
+      };
+
+      pushSnapshot({
+        csvData: newCsvData,
+        logEntries: [newLogEntry, ...current.logEntries],
+        suggestions: current.suggestions.filter((_, idx) => idx !== suggestionIndex),
+        label: suggestion.description,
+      });
+      notify('success', `Applied AI suggestion: ${suggestion.description}`, true);
+    },
+    [current, pushSnapshot, notify]
+  );
+
+  const handleRejectSuggestion = useCallback(
+    (suggestionIndex: number) => {
+      if (!current) return;
+      setHistory((prev) => {
+        const copy = [...prev];
+        if (historyIndex >= 0 && copy[historyIndex]) {
+          copy[historyIndex] = {
+            ...copy[historyIndex],
+            suggestions: copy[historyIndex].suggestions.filter((_, idx) => idx !== suggestionIndex),
+          };
+        }
+        return copy;
+      });
+    },
+    [current, historyIndex]
+  );
+
+  const handleResetOriginal = useCallback(() => {
+    if (history.length === 0) return;
+    const initial = history[0];
+    pushSnapshot({
+      csvData: {
+        header: [...initial.csvData.header],
+        rows: initial.csvData.rows.map((r) => [...r]),
+      },
+      logEntries: [],
+      suggestions: [],
+      label: 'Reset to original dataset',
+    });
+    setHasAiScanned(false);
+    notify('info', 'Reverted to original imported dataset.', true);
+  }, [history, pushSnapshot, notify]);
+
+  const handleRollbackToStep = useCallback(
+    (entryIndexFromNewest: number) => {
+      if (!current) return;
+      const targetEntry = current.logEntries[entryIndexFromNewest];
+      if (!targetEntry) return;
+      const targetSnapshot = history.find((snap) => snap.logEntries[0]?.id === targetEntry.id);
+      if (!targetSnapshot) {
+        notify('error', 'Unable to restore that historical snapshot.');
+        return;
+      }
+      pushSnapshot({
+        csvData: {
+          header: [...targetSnapshot.csvData.header],
+          rows: targetSnapshot.csvData.rows.map((r) => [...r]),
+        },
+        logEntries: [...targetSnapshot.logEntries],
+        suggestions: current.suggestions,
+        label: `Restored to: ${targetEntry.description}`,
+      });
+      notify('info', `Restored dataset to "${targetEntry.description}"`, true);
+    },
+    [current, history, pushSnapshot, notify]
+  );
+
+  const handleReplayRecipe = useCallback(
+    (steps: RecipeOperation[]) => {
+      if (!current) return;
+      let workingData: CsvData = {
+        header: [...current.csvData.header],
+        rows: current.csvData.rows.map((r) => [...r]),
+      };
+      const newEntries: TransformationLogEntry[] = [];
+      let appliedCount = 0;
+
+      for (const step of steps) {
+        const res = replayRecipeStep(workingData, step);
+        if (!res) continue;
+        workingData = res.nextData;
+        appliedCount++;
+        newEntries.unshift({
+          id: Date.now() + appliedCount + Math.floor(Math.random() * 1000),
+          timestamp: new Date().toISOString(),
+          source: 'manual',
+          actionType: res.actionType,
+          columnName: res.columnName,
+          description: res.description,
+          affectedRows: res.affectedRows,
+          affectedCells: res.affectedCells,
+          recipeOp: res.recipeOp,
+          pseudoCode: res.pseudoCode,
+        });
+      }
+
+      if (appliedCount === 0) {
+        notify('info', 'No recipe steps matched the columns in this dataset.');
+        return;
+      }
+
+      pushSnapshot({
+        csvData: workingData,
+        logEntries: [...newEntries, ...current.logEntries],
+        suggestions: current.suggestions,
+        label: `Replayed recipe (${appliedCount} step${appliedCount === 1 ? '' : 's'})`,
+      });
+      notify(
+        'success',
+        `Replayed ${appliedCount} of ${steps.length} recipe step${steps.length === 1 ? '' : 's'}.`,
+        true
+      );
+    },
+    [current, pushSnapshot, notify]
+  );
+
+  const resetApp = () => {
+    setPendingImport(null);
+    setHistory([]);
+    setHistoryIndex(-1);
     setFileName('');
-    setSuggestions([]);
-    setTransformationLog([]);
+    setHasAiScanned(false);
     setIsLoading(false);
     setError(null);
   };
 
   return (
-    <div className="min-h-screen flex flex-col">
-      <header className="bg-white border-b border-slate-200 p-3 px-6 flex justify-between items-center z-10">
-        <div className="flex items-center space-x-3">
-          <span className="text-2xl">✨</span>
-          <h1 className="text-lg font-semibold text-slate-900">Aura</h1>
-        </div>
-        {csvData && (
-          <button 
-            onClick={resetState}
-            className="text-sm border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold py-1.5 px-3 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2">
-            Load New Dataset
+    <div className="min-h-screen flex flex-col bg-slate-100 text-slate-900">
+      <header className="h-[53px] bg-white border-b border-slate-200 px-5 flex justify-between items-center gap-4 shrink-0 z-40">
+        <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
+          Aura
+        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowSettings(true)}
+            className="inline-flex items-center gap-1.5 text-xs border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium py-1.5 px-2.5 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+          >
+            <Settings className="w-3.5 h-3.5 text-slate-500" />
+            <span>Settings</span>
+            {activeProvider.apiStyle !== 'gemini-builtin' && (
+              <span className="hidden sm:inline text-[11px] text-slate-400">
+                · {activeProvider.name}
+              </span>
+            )}
           </button>
-        )}
+          {csvData && (
+            <button
+              type="button"
+              onClick={resetApp}
+              className="text-xs border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold py-1.5 px-3 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+            >
+              Load New Dataset
+            </button>
+          )}
+        </div>
       </header>
 
       <main className="flex-grow">
         {!csvData ? (
-          <DataImportScreen onDataUpload={handleDataUpload} />
+          pendingImport ? (
+            <ImportPreview
+              pendingImport={pendingImport}
+              onConfirm={handleConfirmImport}
+              onCancel={() => setPendingImport(null)}
+            />
+          ) : (
+            <DataImportScreen onStageImport={setPendingImport} />
+          )
         ) : (
           <DataCleaningWorkbench
             fileName={fileName}
             csvData={csvData}
+            originalCsvData={originalCsvData}
+            lastActionDiff={lastActionDiff}
+            stepDiffs={stepDiffs}
             suggestions={suggestions}
             transformationLog={transformationLog}
+            onApplyCleaning={handleApplyCleaning}
             onApproveSuggestion={handleApproveSuggestion}
             onRejectSuggestion={handleRejectSuggestion}
+            onResetOriginal={handleResetOriginal}
+            onRollbackToStep={handleRollbackToStep}
+            onReplayRecipe={handleReplayRecipe}
+            canUndo={canUndo}
+            canRedo={canRedo}
+            undoLabel={undoLabel}
+            redoLabel={redoLabel}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+            aiEnabled={aiEnabled}
+            onToggleAi={handleToggleAi}
+            onRunAiScan={handleRunAiScan}
+            activeProvider={activeProvider}
+            onOpenSettings={() => setShowSettings(true)}
+            hasAiScanned={hasAiScanned}
             isLoading={isLoading}
             error={error}
+            onNotify={(kind, text) => notify(kind, text)}
           />
         )}
       </main>
+
+      {showSettings && (
+        <SettingsModal
+          settings={aiSettings}
+          onUpdateSettings={handleUpdateAiSettings}
+          onClose={() => setShowSettings(false)}
+          onNotify={(kind, text) => notify(kind, text)}
+        />
+      )}
+
+      <ToastContainer
+        toasts={toasts}
+        onDismiss={dismissToast}
+        onUndo={canUndo ? handleUndo : undefined}
+      />
     </div>
   );
 };

@@ -214,7 +214,18 @@ export interface PendingImport {
   rawRows: string[][];
   fileName: string;
   delimiter?: string;
-  source: 'file' | 'url' | 'drive' | 'sample';
+  source:
+    | 'file'
+    | 'url'
+    | 'drive'
+    | 'sheets'
+    | 'excel'
+    | 'paste'
+    | 'github'
+    | 'huggingface'
+    | 'api'
+    | 'dropbox'
+    | 'sample';
 }
 
 export interface CellDiff {

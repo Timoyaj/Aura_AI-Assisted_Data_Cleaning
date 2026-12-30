@@ -42,9 +42,16 @@ const delimiterLabel = (delimiter?: string) => {
 };
 
 const sourceLabel: Record<PendingImport['source'], string> = {
-  file: 'Local CSV',
+  file: 'Local File',
+  excel: 'Excel Workbook',
   url: 'URL Import',
   drive: 'Google Drive',
+  sheets: 'Google Sheets',
+  paste: 'Clipboard Paste',
+  github: 'GitHub',
+  huggingface: 'Hugging Face',
+  api: 'REST API',
+  dropbox: 'Dropbox',
   sample: 'Sample Dataset',
 };
 

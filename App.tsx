@@ -1,10 +1,13 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
-import { Settings } from 'lucide-react';
+import { BookOpen, Settings } from 'lucide-react';
 import DataImportScreen from './components/DataImportScreen';
 import ImportPreview from './components/ImportPreview';
 import DataCleaningWorkbench from './components/DataCleaningWorkbench';
 import SettingsModal from './components/SettingsModal';
+import DocsModal from './components/DocsModal';
+import Tooltip from './components/Tooltip';
 import ToastContainer from './components/ToastContainer';
+import type { DocsSectionId } from './utils/apiDocsData';
 import { getCleaningSuggestions } from './services/geminiService';
 import type {
   AiScanOptions,
@@ -56,6 +59,7 @@ const App: React.FC = () => {
   });
   const [aiSettings, setAiSettings] = useState<AiSettings>(() => loadAiSettings());
   const [showSettings, setShowSettings] = useState<boolean>(false);
+  const [docsSection, setDocsSection] = useState<DocsSectionId | null>(null);
 
   const activeProvider = useMemo(() => getActiveProvider(aiSettings), [aiSettings]);
 
@@ -466,31 +470,47 @@ const App: React.FC = () => {
   return (
     <div className="min-h-screen flex flex-col bg-slate-100 text-slate-900">
       <header className="h-[53px] bg-white border-b border-slate-200 px-5 flex justify-between items-center gap-4 shrink-0 z-40">
-        <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-          Aura
-        </span>
+        <Tooltip content="Aura data cleaning & wrangling workbench" placement="bottom">
+          <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-default">
+            Aura
+          </span>
+        </Tooltip>
         <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowSettings(true)}
-            className="inline-flex items-center gap-1.5 text-xs border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium py-1.5 px-2.5 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
-          >
-            <Settings className="w-3.5 h-3.5 text-slate-500" />
-            <span>Settings</span>
-            {activeProvider.apiStyle !== 'gemini-builtin' && (
-              <span className="hidden sm:inline text-[11px] text-slate-400">
-                · {activeProvider.name}
-              </span>
-            )}
-          </button>
-          {csvData && (
+          <Tooltip content="Open user guide, App HTTP API, recipe ops, and formula reference" placement="bottom">
             <button
               type="button"
-              onClick={resetApp}
-              className="text-xs border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold py-1.5 px-3 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+              onClick={() => setDocsSection('overview')}
+              className="inline-flex items-center gap-1.5 text-xs border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium py-1.5 px-2.5 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
             >
-              Load New Dataset
+              <BookOpen className="w-3.5 h-3.5 text-slate-500" />
+              <span>Docs & API</span>
             </button>
+          </Tooltip>
+          <Tooltip content="Configure AI providers (BYOK), discover free models, and adjust key storage" placement="bottom">
+            <button
+              type="button"
+              onClick={() => setShowSettings(true)}
+              className="inline-flex items-center gap-1.5 text-xs border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium py-1.5 px-2.5 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+            >
+              <Settings className="w-3.5 h-3.5 text-slate-500" />
+              <span>Settings</span>
+              {activeProvider.apiStyle !== 'gemini-builtin' && (
+                <span className="hidden sm:inline text-[11px] text-slate-400">
+                  · {activeProvider.name}
+                </span>
+              )}
+            </button>
+          </Tooltip>
+          {csvData && (
+            <Tooltip content="Return to import screen and load a different dataset" placement="bottom">
+              <button
+                type="button"
+                onClick={resetApp}
+                className="text-xs border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold py-1.5 px-3 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+              >
+                Load New Dataset
+              </button>
+            </Tooltip>
           )}
         </div>
       </header>
@@ -532,6 +552,7 @@ const App: React.FC = () => {
             onRunAiScan={handleRunAiScan}
             activeProvider={activeProvider}
             onOpenSettings={() => setShowSettings(true)}
+            onOpenDocs={(sec) => setDocsSection(sec ?? 'overview')}
             hasAiScanned={hasAiScanned}
             isLoading={isLoading}
             error={error}
@@ -546,6 +567,13 @@ const App: React.FC = () => {
           onUpdateSettings={handleUpdateAiSettings}
           onClose={() => setShowSettings(false)}
           onNotify={(kind, text) => notify(kind, text)}
+        />
+      )}
+
+      {docsSection && (
+        <DocsModal
+          initialSection={docsSection}
+          onClose={() => setDocsSection(null)}
         />
       )}
 

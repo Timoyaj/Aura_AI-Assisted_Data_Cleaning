@@ -578,6 +578,166 @@ async function createServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
 
+  // Safe outbound connector proxy for public open data, GitHub, Dropbox, Hugging Face, and REST APIs.
+  // Validates every redirect hop against private/loopback/metadata IP blocks and strips auth headers cross-origin.
+  app.post('/api/connectors/fetch', async (req, res) => {
+    const body = req.body as {
+      url?: unknown;
+      headers?: unknown;
+      maxBytes?: unknown;
+    } | undefined;
+
+    const rawUrl = typeof body?.url === 'string' ? body.url.trim() : '';
+    if (!rawUrl || rawUrl.length > 2048) {
+      res.status(400).json({ ok: false, error: 'A valid http:// or https:// URL is required.' });
+      return;
+    }
+
+    const customHeaders: Record<string, string> = {
+      Accept: 'text/csv, application/json, text/plain, */*',
+      'User-Agent': 'Aura-Data-Workbench/1.0',
+    };
+    const secretValues: string[] = [];
+    const allowedCustomHeaderNames = new Set([
+      'authorization',
+      'x-api-key',
+      'api-key',
+      'x-app-token',
+      'accept',
+    ]);
+
+    if (body?.headers && typeof body.headers === 'object' && !Array.isArray(body.headers)) {
+      for (const [k, v] of Object.entries(body.headers as Record<string, unknown>)) {
+        if (typeof v !== 'string' || !v.trim() || v.length > 2048) continue;
+        const lower = k.trim().toLowerCase();
+        if (!allowedCustomHeaderNames.has(lower)) continue;
+        customHeaders[k.trim()] = v.trim();
+        if (lower === 'authorization' || lower.includes('key') || lower.includes('token')) {
+          secretValues.push(v.trim());
+        }
+      }
+    }
+
+    const redactAll = (text: string) =>
+      secretValues.reduce((acc, s) => redactSecret(acc, s), text);
+
+    const maxBytes = Math.min(10 * 1024 * 1024, Math.max(1024, Number(body?.maxBytes) || 8 * 1024 * 1024));
+
+    try {
+      let currentUrl = validateExternalBaseUrl(rawUrl);
+      const initialOrigin = currentUrl.origin;
+      let response: Response | null = null;
+
+      for (let hop = 0; hop < 4; hop++) {
+        const isCrossOrigin = currentUrl.origin !== initialOrigin;
+        const headersForHop: Record<string, string> = {};
+        for (const [k, v] of Object.entries(customHeaders)) {
+          const lower = k.toLowerCase();
+          if (
+            isCrossOrigin &&
+            (lower === 'authorization' ||
+              lower === 'x-api-key' ||
+              lower === 'api-key' ||
+              lower === 'x-app-token')
+          ) {
+            continue;
+          }
+          headersForHop[k] = v;
+        }
+
+        const r = await fetch(currentUrl.toString(), {
+          method: 'GET',
+          headers: headersForHop,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(20000),
+        });
+
+        if (r.status >= 300 && r.status < 400) {
+          const location = r.headers.get('location');
+          await r.body?.cancel().catch(() => {});
+          if (!location) {
+            throw new Error(`Redirect response (${r.status}) missing Location header.`);
+          }
+          const nextUrl = new URL(location, currentUrl);
+          currentUrl = validateExternalBaseUrl(nextUrl.toString());
+          continue;
+        }
+        response = r;
+        break;
+      }
+
+      if (!response) {
+        throw new Error('Too many redirects while fetching the remote dataset.');
+      }
+
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        res.status(502).json({
+          ok: false,
+          error: redactAll(
+            `Remote source returned HTTP ${response.status} ${response.statusText}${errText ? `: ${errText.slice(0, 160)}` : ''}`
+          ),
+        });
+        return;
+      }
+
+      const contentType = response.headers.get('content-type') ?? '';
+      const reader = response.body?.getReader();
+      if (!reader) {
+        const text = await response.text();
+        res.json({
+          ok: true,
+          content: text.slice(0, maxBytes),
+          contentType,
+          finalUrl: currentUrl.toString(),
+          truncated: text.length > maxBytes,
+        });
+        return;
+      }
+
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      let truncated = false;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          if (total + value.byteLength > maxBytes) {
+            const slice = value.subarray(0, maxBytes - total);
+            chunks.push(slice);
+            total += slice.byteLength;
+            truncated = true;
+            await reader.cancel().catch(() => {});
+            break;
+          }
+          chunks.push(value);
+          total += value.byteLength;
+        }
+      }
+
+      const combined = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        combined.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      const decoder = new TextDecoder('utf-8');
+      const content = decoder.decode(combined);
+
+      res.json({
+        ok: true,
+        content,
+        contentType,
+        finalUrl: currentUrl.toString(),
+        truncated,
+      });
+    } catch (error) {
+      const msg =
+        error instanceof Error ? redactAll(error.message) : 'Failed to fetch remote dataset.';
+      res.status(502).json({ ok: false, error: msg });
+    }
+  });
+
   app.post('/api/providers/models', async (req, res) => {
     const rawProvider = (req.body as { provider?: unknown } | undefined)?.provider;
     const rawObj = rawProvider && typeof rawProvider === 'object' ? (rawProvider as Record<string, unknown>) : {};
